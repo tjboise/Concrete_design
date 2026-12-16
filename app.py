@@ -532,6 +532,15 @@ def main():
         st.markdown("**GWP Constraint**")
         max_gwp_val = st.slider("Max GWP (kg CO₂-eq/m³)", 150, 550, 500, step=10)
 
+        st.markdown("**Chloride Constraint**")
+        require_chloride = st.checkbox(
+            "Require chloride pass (RCPT < 1200 C)",
+            value=False,
+            disabled=(chl_meta is None),
+            help="Uses a CatBoost classifier trained on 486 literature mixes (AUC=0.802). "
+                 "Applies to the Optimize Strength tab.",
+        )
+
         st.markdown("**Available SCMs**")
         scm_c1, scm_c2 = st.columns(2)
         use_fa = scm_c1.checkbox("Fly Ash", value=True)
@@ -879,32 +888,24 @@ def main():
             st.warning("Chloride model not found (`models/chloride_model.pkl`). "
                        "Chloride constraint will be unavailable.")
 
-        oc1, oc2, oc3 = st.columns(3)
+        oc1, oc2 = st.columns(2)
         with oc1:
             st.markdown("**Optimize for**")
             opt_day_lbl = st.radio(
                 "Target strength", ["28-Day", "7-Day", "56-Day"],
-                horizontal=True, label_visibility="collapsed",
+                horizontal=False, label_visibility="collapsed",
             )
             opt_day = {'28-Day': '28day', '7-Day': '7day', '56-Day': '56day'}[opt_day_lbl]
 
         with oc2:
-            st.markdown("**Max GWP (kg CO₂/m³)**")
-            opt_max_gwp = st.slider(
-                "Max GWP", 150, 550, 400, step=10,
-                label_visibility="collapsed",
-            )
+            st.markdown("**Available SCMs**")
+            opt_fa = st.checkbox("Allow Fly Ash", value=use_fa, key="opt_fa")
+            opt_sc = st.checkbox("Allow Slag",    value=use_sc, key="opt_sc")
 
-        with oc3:
-            st.markdown("**Constraints**")
-            opt_chloride = st.checkbox(
-                "Require chloride pass  (RCPT < 1 200 C)",
-                value=True,
-                disabled=(chl_meta is None),
-            )
-            oa, ob = st.columns(2)
-            opt_fa = oa.checkbox("Allow Fly Ash", value=True)
-            opt_sc = ob.checkbox("Allow Slag",    value=True)
+        st.caption(
+            f"Constraints from sidebar — GWP ≤ **{max_gwp_val}** kg CO₂/m³"
+            + (f" · Chloride pass required" if require_chloride else "")
+        )
 
         st.markdown("---")
         run_opt = st.button("🚀 Run Optimizer", type="primary", key="opt_run_btn")
@@ -914,8 +915,8 @@ def main():
                 opt_result = run_strength_optimizer(
                     rec, chl_meta,
                     target_day=opt_day,
-                    max_gwp=opt_max_gwp,
-                    require_chloride=opt_chloride and (chl_meta is not None),
+                    max_gwp=max_gwp_val,
+                    require_chloride=require_chloride and (chl_meta is not None),
                     use_fa=opt_fa,
                     use_sc=opt_sc,
                 )
