@@ -939,7 +939,7 @@ def main():
                           f"{(opt_pred.get(opt_day) or 0)*us:.1f} {sl}")
                 m2.metric("GWP",
                           f"{opt_gwp:.1f} kg CO₂/m³",
-                          delta=f"{opt_gwp - opt_max_gwp:.0f} vs limit",
+                          delta=f"{opt_gwp - max_gwp_val:.0f} vs limit",
                           delta_color="inverse")
                 if opt_chl is not None:
                     chl_pass = opt_chl >= 0.65
