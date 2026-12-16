@@ -530,7 +530,16 @@ def main():
                 min_56d_mpa = st.slider("Min 56-Day (psi)", 2900, 13000, 5800, step=100) / 145.038
 
         st.markdown("**GWP Constraint**")
-        max_gwp_val = st.slider("Max GWP (kg CO₂-eq/m³)", 150, 550, 500, step=10)
+        _gwp_unit = f"kg CO₂/m³" if unit_sys == 'Metric' else f"lb CO₂/yd³"
+        _gwp_lo   = round(150 * um)
+        _gwp_hi   = round(550 * um)
+        _gwp_def  = round(500 * um)
+        _gwp_step = round(10  * um)
+        max_gwp_display = st.slider(
+            f"Max GWP ({_gwp_unit})",
+            _gwp_lo, _gwp_hi, _gwp_def, step=_gwp_step,
+        )
+        max_gwp_val = max_gwp_display / um   # always kg CO₂/m³ internally
 
         st.markdown("**Chloride Constraint**")
         require_chloride = st.checkbox(
@@ -903,8 +912,8 @@ def main():
             opt_sc = st.checkbox("Allow Slag",    value=use_sc, key="opt_sc")
 
         st.caption(
-            f"Constraints from sidebar — GWP ≤ **{max_gwp_val}** kg CO₂/m³"
-            + (f" · Chloride pass required" if require_chloride else "")
+            f"Constraints from sidebar — GWP ≤ **{max_gwp_display}** {_gwp_unit}"
+            + (" · Chloride pass required" if require_chloride else "")
         )
 
         st.markdown("---")
@@ -938,8 +947,8 @@ def main():
                 m1.metric(f"{opt_day_lbl} Strength",
                           f"{(opt_pred.get(opt_day) or 0)*us:.1f} {sl}")
                 m2.metric("GWP",
-                          f"{opt_gwp:.1f} kg CO₂/m³",
-                          delta=f"{opt_gwp - max_gwp_val:.0f} vs limit",
+                          f"{opt_gwp * um:.1f} {_gwp_unit}",
+                          delta=f"{(opt_gwp - max_gwp_val) * um:.0f} vs limit",
                           delta_color="inverse")
                 if opt_chl is not None:
                     chl_pass = opt_chl >= 0.65
