@@ -128,16 +128,40 @@ def _vfinal_batch(X: np.ndarray) -> np.ndarray:
 # NSGA-II problem definition
 # ---------------------------------------------------------------------------
 
+def chloride_proba_batch(model, X: np.ndarray) -> np.ndarray:
+    """X: (n, 10) raw features (SF=0) → (n,) P(RCPT < 1200 C) from the chloride classifier."""
+    PC=X[:,0]; FA=X[:,1]; SC=X[:,2]
+    FAGG=X[:,3]; CAGG=X[:,4]; WATER=X[:,5]
+    AEA=X[:,6]; WR_HR=X[:,7]; WR=X[:,8]; ACC=X[:,9]
+    binder = PC + FA + SC
+    agg    = FAGG + CAGG
+    sb = np.maximum(binder, 1e-9)
+    sa = np.maximum(agg, 1e-9)
+    feats = np.column_stack([
+        PC, FA, SC, np.zeros_like(PC), FAGG, CAGG, WATER, AEA, WR_HR, WR, ACC,
+        binder,
+        WATER / sb,
+        binder / np.maximum(binder + agg, 1e-9),   # b/a = binder / (binder + agg), as in training
+        (FA + SC) / sb,
+        CAGG / sa, FAGG / sa,
+        PC / sb, FA / sb, SC / sb,
+    ])
+    return model.predict_proba(feats)[:, 1]
+
+
 class _ConcreteProblem(Problem):
     def __init__(self, rec: 'ConcreteRecommender',
                  use_fa: bool, use_sc: bool,
                  min_7d:  float | None, min_28d: float | None,
-                 min_56d: float | None, max_gwp:  float | None):
+                 min_56d: float | None, max_gwp:  float | None,
+                 chloride_model=None, chloride_threshold: float = 0.65):
         self.rec     = rec
         self.min_7d  = min_7d
         self.min_28d = min_28d
         self.min_56d = min_56d if (min_56d is not None and rec.model_56d is not None) else None
         self.max_gwp = max_gwp
+        self.chloride_model     = chloride_model
+        self.chloride_threshold = chloride_threshold
 
         xl = np.array([BOUNDS_L1[f][0] for f in RAW_FEATURES], dtype=float)
         xu = np.array([BOUNDS_L1[f][1] for f in RAW_FEATURES], dtype=float)
@@ -151,6 +175,7 @@ class _ConcreteProblem(Problem):
         if min_28d is not None: n_constr += 1
         if self.min_56d is not None: n_constr += 1
         if max_gwp is not None: n_constr += 1
+        if chloride_model is not None: n_constr += 1
 
         super().__init__(n_var=10, n_obj=2, n_ieq_constr=n_constr, xl=xl, xu=xu)
 
@@ -219,6 +244,9 @@ class _ConcreteProblem(Problem):
             G = np.column_stack([G, self.min_56d - pred_56])
         if self.max_gwp is not None:
             G = np.column_stack([G, gwp - self.max_gwp])
+        if self.chloride_model is not None:
+            p_pass = chloride_proba_batch(self.chloride_model, X)
+            G = np.column_stack([G, self.chloride_threshold - p_pass])
 
         out["G"] = G
 
@@ -277,15 +305,19 @@ class ConcreteRecommender:
         min_28d: float | None = None,
         min_56d: float | None = None,
         max_gwp: float | None = None,
+        chloride_model=None,
+        chloride_threshold: float = 0.65,
         pop_size: int = 100,
         n_gen:    int = 100,
         seed:     int = 42,
     ) -> list[dict]:
         """
         Run NSGA-II minimizing GWP and maximizing 28-day strength.
+        If chloride_model is given, P(pass) >= chloride_threshold is added as a constraint.
         Returns Pareto front as a list of solution dicts sorted by GWP.
         """
-        problem = _ConcreteProblem(self, use_fa, use_sc, min_7d, min_28d, min_56d, max_gwp)
+        problem = _ConcreteProblem(self, use_fa, use_sc, min_7d, min_28d, min_56d, max_gwp,
+                                   chloride_model, chloride_threshold)
 
         algorithm = NSGA2(
             pop_size=pop_size,
@@ -320,6 +352,8 @@ class ConcreteRecommender:
                 'total_binder': tb,
                 'wb_ratio':    wb,
                 'scm_pct':     (mix['FA'] + mix['SC']) / max(tb, 1e-9),
+                'chl_proba':   (float(chloride_proba_batch(chloride_model, res.X[i:i+1])[0])
+                                if chloride_model is not None else None),
             })
 
         solutions.sort(key=lambda s: s['gwp'])
