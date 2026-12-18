@@ -15,6 +15,7 @@ from recommender import (
     ConcreteRecommender, compute_derived_df, compute_gwp,
     RAW_FEATURES, FEATURES_7D, FEATURES_28D, FEATURES_56D,
     BOUNDS_L1, GWP_COEF, chloride_proba_batch,
+    __version__ as REC_VERSION,
 )
 
 warnings.filterwarnings('ignore')
@@ -70,11 +71,30 @@ def load_chloride_model():
     return joblib.load(path)
 
 
+def run_strength_optimizer(rec, chl_meta, max_gwp, require_chloride, use_fa, use_sc):
+    """NSGA-II under GWP (+ optional chloride) constraints; return the highest-28d-strength Pareto solution."""
+    solutions = rec.run_nsga2(
+        use_fa=use_fa, use_sc=use_sc, max_gwp=max_gwp,
+        chloride_model=(chl_meta['model'] if (require_chloride and chl_meta) else None),
+        pop_size=100, n_gen=100,
+    )
+    if not solutions:
+        return None
+    best = max(range(len(solutions)), key=lambda i: solutions[i]['strength_28d'])
+    sol  = solutions[best]
+    chl  = sol.get('chl_proba')
+    if chl is None and chl_meta is not None:
+        x = np.array([[sol['mix'][f] for f in RAW_FEATURES]])
+        chl = float(chloride_proba_batch(chl_meta['model'], x)[0])
+    return {'solutions': solutions, 'best_idx': best, 'mix': sol['mix'],
+            'pred': sol['predicted'], 'gwp': sol['gwp'], 'chl_proba': chl}
+
+
 # ---------------------------------------------------------------------------
 # Model loading / auto-training (CatBoost Chain)
 # ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner=False)
-def load_or_train():
+def load_or_train(version: str):
     os.makedirs(MODELS_DIR, exist_ok=True)
     df_raw = pd.read_csv(DATA_PATH)
 
@@ -381,7 +401,7 @@ def main():
     st.divider()
 
     with st.spinner("Loading models… (first run trains CatBoost Chain, ~30–60 s)"):
-        df, rec = load_or_train()
+        df, rec = load_or_train(REC_VERSION)
     chl_meta = load_chloride_model()
 
     # -----------------------------------------------------------------------
@@ -438,8 +458,8 @@ def main():
             "Require chloride pass (RCPT < 1200 C)",
             value=False,
             disabled=(chl_meta is None),
-            help="CatBoost classifier trained on 486 literature mixes (AUC=0.802). "
-                 "When checked, NSGA-II only keeps mixes with P(pass) >= 0.65.",
+            help="Uses a CatBoost classifier trained on 486 literature mixes (AUC=0.802). "
+                 "Applies to the Optimize Strength tab.",
         )
 
         st.markdown("**Available SCMs**")
@@ -466,7 +486,6 @@ def main():
                     use_fa=use_fa, use_sc=use_sc,
                     min_7d=min_7d_mpa, min_28d=min_28d_mpa,
                     min_56d=min_56d_mpa, max_gwp=max_gwp_val,
-                    chloride_model=(chl_meta['model'] if (require_chloride and chl_meta) else None),
                     pop_size=100, n_gen=100,
                 )
             except Exception as _e:
@@ -479,7 +498,6 @@ def main():
             'min_28d_mpa': min_28d_mpa, 'max_gwp': max_gwp_val,
         }
         st.session_state.pop('adj_predicted', None)
-        st.session_state.pop('adj_chl', None)
 
         df_hist = rec.recommend_historical(
             min_28d=min_28d_mpa, max_gwp=max_gwp_val,
@@ -492,7 +510,7 @@ def main():
     # -----------------------------------------------------------------------
     # Tabs
     # -----------------------------------------------------------------------
-    tab1, tab2, tab3 = st.tabs(["NSGA-II", "Historical Mixes", "Strength Prediction"])
+    tab1, tab2, tab3, tab4 = st.tabs(["NSGA-II", "Historical Mixes", "Strength Prediction", "Optimize Strength"])
 
     # ═══════════════════════════════════════════════════════════════════════
     # Tab 1 — Pareto Front
@@ -568,7 +586,6 @@ def main():
                 if st.session_state.get('_prev_sel') != sel:
                     st.session_state.pop('adj_predicted', None)
                     st.session_state.pop('adj_gwp', None)
-                    st.session_state.pop('adj_chl', None)
                 st.session_state['_prev_sel'] = sel
 
                 col_a, col_b = st.columns([1, 1])
@@ -616,19 +633,6 @@ def main():
                         f'Original (NSGA-II)': f"{sol['gwp']:.1f} kg CO₂/m³",
                         'Adjusted': f"{adj_gwp:.1f} kg CO₂/m³" if adj_gwp is not None else "—",
                     })
-                    if chl_meta is not None:
-                        _p0 = sol.get('chl_proba')
-                        if _p0 is None:
-                            _p0 = float(chloride_proba_batch(
-                                chl_meta['model'],
-                                np.array([[mix.get(f, 0.0) for f in RAW_FEATURES]]))[0])
-                        _p1 = st.session_state.get('adj_chl')
-                        comp_rows.append({
-                            'Metric': 'Chloride P(pass)',
-                            f'Original (NSGA-II)': f"{_p0:.0%} {'✅' if _p0 >= 0.65 else '❌'}",
-                            'Adjusted': (f"{_p1:.0%} {'✅' if _p1 >= 0.65 else '❌'}"
-                                         if _p1 is not None else "—"),
-                        })
                     st.dataframe(
                         pd.DataFrame(comp_rows),
                         hide_index=True,
@@ -638,10 +642,6 @@ def main():
                     if st.button("🔄 Recalculate", key="recalc_btn"):
                         st.session_state['adj_predicted'] = rec.predict_all(current_mix)
                         st.session_state['adj_gwp']       = compute_gwp(current_mix)
-                        if chl_meta is not None:
-                            st.session_state['adj_chl'] = float(chloride_proba_batch(
-                                chl_meta['model'],
-                                np.array([[current_mix.get(f, 0.0) for f in RAW_FEATURES]]))[0])
 
                     st.download_button(
                         "📥 Download Full Pareto Front (CSV)",
@@ -798,6 +798,106 @@ def main():
 
     # ═══════════════════════════════════════════════════════════════════════
     # Tab 4 — Optimize Strength
+    # ═══════════════════════════════════════════════════════════════════════
+    with tab4:
+        st.markdown(
+            "Find the mix design that **maximizes 28-day compressive strength** "
+            "while satisfying your GWP and chloride constraints. "
+            "Algorithm: NSGA-II (GWP vs strength Pareto search); the highest-strength "
+            "feasible solution on the front is reported."
+        )
+
+        if chl_meta is None:
+            st.warning("Chloride model not found (`models/chloride_model.pkl`). "
+                       "Chloride constraint will be unavailable.")
+
+        st.markdown("**Available SCMs**")
+        oc1, oc2, _ = st.columns([1, 1, 3])
+        opt_fa = oc1.checkbox("Allow Fly Ash", value=use_fa, key="opt_fa")
+        opt_sc = oc2.checkbox("Allow Slag",    value=use_sc, key="opt_sc")
+
+        st.caption(
+            f"Constraints from sidebar — GWP ≤ **{max_gwp_display}** {_gwp_unit}"
+            + (" · Chloride pass required" if require_chloride else "")
+        )
+
+        st.markdown("---")
+        run_opt = st.button("🚀 Run Optimizer", type="primary", key="opt_run_btn")
+
+        if run_opt:
+            with st.spinner("Running NSGA-II…"):
+                opt_result = run_strength_optimizer(
+                    rec, chl_meta,
+                    max_gwp=max_gwp_val,
+                    require_chloride=require_chloride and (chl_meta is not None),
+                    use_fa=opt_fa,
+                    use_sc=opt_sc,
+                )
+            st.session_state['opt_result'] = opt_result
+
+        if 'opt_result' in st.session_state:
+            opt_result = st.session_state['opt_result']
+            if opt_result is None:
+                st.error("Optimizer could not find a feasible solution. Try relaxing GWP limit or disabling chloride constraint.")
+            else:
+                opt_mix  = opt_result['mix']
+                opt_pred = opt_result['pred']
+                opt_gwp  = opt_result['gwp']
+                opt_chl  = opt_result['chl_proba']
+
+                # ── Key metrics ─────────────────────────────────────────
+                st.markdown("### Results")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("28-Day Strength",
+                          f"{(opt_pred.get('28day') or 0)*us:.1f} {sl}")
+                m2.metric("GWP",
+                          f"{opt_gwp * um:.1f} {_gwp_unit}",
+                          delta=f"{(opt_gwp - max_gwp_val) * um:.0f} vs limit",
+                          delta_color="inverse")
+                if opt_chl is not None:
+                    chl_pass = opt_chl >= 0.65
+                    m3.metric(
+                        "Chloride",
+                        "✅ PASS" if chl_pass else "❌ FAIL",
+                        f"P(pass) = {opt_chl:.0%}",
+                        delta_color="normal" if chl_pass else "inverse",
+                    )
+
+                st.markdown("**Pareto front under your constraints**")
+                st.plotly_chart(pareto_chart(opt_result['solutions'], opt_result['best_idx'], us, sl),
+                                use_container_width=True)
+
+                st.markdown("---")
+                r1, r2 = st.columns([1, 1])
+
+                with r1:
+                    st.markdown("**Optimal Mix Design**")
+                    rows = []
+                    for k in RAW_FEATURES:
+                        v_disp = round(float(opt_mix.get(k, 0)) * um, 2)
+                        rows.append({'Material': MATERIAL_LABELS.get(k, k),
+                                     f'Amount ({ml})': v_disp})
+                    # Derived ratios
+                    binder = sum(opt_mix.get(k, 0) for k in ['PC','FA','SC'])
+                    if binder > 0:
+                        rows.append({'Material': '— w/cm', f'Amount ({ml})': round(opt_mix.get('WATER',0)/binder, 3)})
+                        rows.append({'Material': '— SCM%', f'Amount ({ml})': round((opt_mix.get('FA',0)+opt_mix.get('SC',0))/binder*100, 1)})
+                    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+                    # All-day strength
+                    st.markdown("**Predicted Strength (all ages)**")
+                    s_rows = [
+                        {'Age': '7-Day',  'Strength': f"{(opt_pred.get('7day')  or 0)*us:.1f} {sl}"},
+                        {'Age': '28-Day', 'Strength': f"{(opt_pred.get('28day') or 0)*us:.1f} {sl}"},
+                        {'Age': '56-Day', 'Strength': f"{(opt_pred.get('56day') or 0)*us:.1f} {sl}"},
+                    ]
+                    st.dataframe(pd.DataFrame(s_rows), hide_index=True, use_container_width=True)
+
+                with r2:
+                    st.markdown("**Mix Composition**")
+                    st.plotly_chart(mix_pie_chart(opt_mix), use_container_width=True)
+                    st.markdown("**GWP Breakdown**")
+                    st.plotly_chart(gwp_breakdown_chart(opt_mix), use_container_width=True)
 
 
 if __name__ == '__main__':
