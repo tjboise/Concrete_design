@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-__version__ = "2.0.0"  # min_7d / min_56d constraints
+__version__ = "2.1.0"  # chloride constraint in run_nsga2
 
 import warnings
 import numpy as np
