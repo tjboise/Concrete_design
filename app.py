@@ -72,22 +72,18 @@ def load_chloride_model():
 
 
 def run_strength_optimizer(rec, chl_meta, max_gwp, require_chloride, use_fa, use_sc):
-    """NSGA-II under GWP (+ optional chloride) constraints; return the highest-28d-strength Pareto solution."""
-    solutions = rec.run_nsga2(
+    """Maximize 28d strength subject to GWP <= max_gwp and optional chloride pass."""
+    sol = rec.run_max_strength(
         use_fa=use_fa, use_sc=use_sc, max_gwp=max_gwp,
         chloride_model=(chl_meta['model'] if (require_chloride and chl_meta) else None),
-        pop_size=100, n_gen=100,
     )
-    if not solutions:
+    if sol is None:
         return None
-    best = max(range(len(solutions)), key=lambda i: solutions[i]['strength_28d'])
-    sol  = solutions[best]
-    chl  = sol.get('chl_proba')
+    chl = sol['chl_proba']
     if chl is None and chl_meta is not None:
         x = np.array([[sol['mix'][f] for f in RAW_FEATURES]])
         chl = float(chloride_proba_batch(chl_meta['model'], x)[0])
-    return {'solutions': solutions, 'best_idx': best, 'mix': sol['mix'],
-            'pred': sol['predicted'], 'gwp': sol['gwp'], 'chl_proba': chl}
+    return {'mix': sol['mix'], 'pred': sol['predicted'], 'gwp': sol['gwp'], 'chl_proba': chl}
 
 
 # ---------------------------------------------------------------------------
@@ -803,8 +799,7 @@ def main():
         st.markdown(
             "Find the mix design that **maximizes 28-day compressive strength** "
             "while satisfying your GWP and chloride constraints. "
-            "Algorithm: NSGA-II (GWP vs strength Pareto search); the highest-strength "
-            "feasible solution on the front is reported."
+            "Algorithm: genetic algorithm (single objective: maximize strength; GWP and chloride are constraints)."
         )
 
         if chl_meta is None:
@@ -825,7 +820,7 @@ def main():
         run_opt = st.button("🚀 Run Optimizer", type="primary", key="opt_run_btn")
 
         if run_opt:
-            with st.spinner("Running NSGA-II…"):
+            with st.spinner("Optimizing…"):
                 opt_result = run_strength_optimizer(
                     rec, chl_meta,
                     max_gwp=max_gwp_val,
@@ -862,10 +857,6 @@ def main():
                         f"P(pass) = {opt_chl:.0%}",
                         delta_color="normal" if chl_pass else "inverse",
                     )
-
-                st.markdown("**Pareto front under your constraints**")
-                st.plotly_chart(pareto_chart(opt_result['solutions'], opt_result['best_idx'], us, sl),
-                                use_container_width=True)
 
                 st.markdown("---")
                 r1, r2 = st.columns([1, 1])

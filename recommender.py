@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-__version__ = "2.1.0"  # chloride constraint in run_nsga2
+__version__ = "2.2.0"  # single-objective run_max_strength
 
 import warnings
 import numpy as np
 import pandas as pd
 from catboost import CatBoostRegressor
 from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.algorithms.soo.nonconvex.ga import GA
 from pymoo.core.problem import Problem
 from pymoo.operators.crossover.sbx import SBX
 from pymoo.operators.mutation.pm import PM
@@ -154,7 +155,9 @@ class _ConcreteProblem(Problem):
                  use_fa: bool, use_sc: bool,
                  min_7d:  float | None, min_28d: float | None,
                  min_56d: float | None, max_gwp:  float | None,
-                 chloride_model=None, chloride_threshold: float = 0.65):
+                 chloride_model=None, chloride_threshold: float = 0.65,
+                 single_objective: bool = False):
+        self.single_objective = single_objective
         self.rec     = rec
         self.min_7d  = min_7d
         self.min_28d = min_28d
@@ -177,7 +180,8 @@ class _ConcreteProblem(Problem):
         if max_gwp is not None: n_constr += 1
         if chloride_model is not None: n_constr += 1
 
-        super().__init__(n_var=10, n_obj=2, n_ieq_constr=n_constr, xl=xl, xu=xu)
+        super().__init__(n_var=10, n_obj=1 if single_objective else 2,
+                         n_ieq_constr=n_constr, xl=xl, xu=xu)
 
     def _evaluate(self, X: np.ndarray, out: dict, *args, **kwargs):
         PC=X[:,0]; FA=X[:,1]; SC=X[:,2]
@@ -208,7 +212,8 @@ class _ConcreteProblem(Problem):
         feat24 = np.hstack([feat23, pred_7.reshape(-1, 1)])
         pred_28 = self.rec.model_28d.predict(feat24)
 
-        out["F"] = np.column_stack([gwp, -pred_28])
+        out["F"] = (-pred_28).reshape(-1, 1) if self.single_objective \
+            else np.column_stack([gwp, -pred_28])
 
         vagg   = FAGG/2630 + CAGG/2710
         vfinal = _vfinal_batch(X)
@@ -358,6 +363,65 @@ class ConcreteRecommender:
 
         solutions.sort(key=lambda s: s['gwp'])
         return solutions
+
+    # ------------------------------------------------------------------
+    # Single-objective: maximize 28-day strength under constraints
+    # ------------------------------------------------------------------
+
+    def run_max_strength(
+        self,
+        use_fa:  bool = True,
+        use_sc:  bool = True,
+        max_gwp: float | None = None,
+        chloride_model=None,
+        chloride_threshold: float = 0.65,
+        pop_size: int = 150,
+        n_gen:    int = 200,
+        seed:     int = 42,
+        n_starts: int = 3,
+    ) -> dict | None:
+        """
+        Maximize 28-day strength (single objective) with GWP <= max_gwp and optional
+        chloride constraint, on top of the same ratio/physics constraint layers.
+        The GA can stall in a local optimum, so it is restarted n_starts times with
+        different seeds and the best feasible result is kept (still deterministic).
+        Returns one solution dict, or None if no feasible mix was found.
+        """
+        problem = _ConcreteProblem(self, use_fa, use_sc, None, None, None, max_gwp,
+                                   chloride_model, chloride_threshold, single_objective=True)
+        algorithm = GA(
+            pop_size=pop_size,
+            sampling=FloatRandomSampling(),
+            crossover=SBX(prob=0.9, eta=15),
+            mutation=PM(eta=20),
+            eliminate_duplicates=True,
+        )
+        best_x, best_f = None, np.inf
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            for k in range(n_starts):
+                res = pymoo_minimize(problem, algorithm, ('n_gen', n_gen),
+                                     seed=seed + k, verbose=False)
+                if res.X is not None and float(np.ravel(res.F)[0]) < best_f:
+                    best_x, best_f = np.atleast_2d(res.X)[0], float(np.ravel(res.F)[0])
+
+        if best_x is None:
+            return None
+        x   = best_x
+        mix = {f: float(x[j]) for j, f in enumerate(RAW_FEATURES)}
+        tb  = mix['PC'] + mix['FA'] + mix['SC']
+        pred = self.predict_all(mix)
+        return {
+            'mix':          mix,
+            'gwp':          float(_gwp_batch(x.reshape(1, -1))[0]),
+            'strength_28d': pred['28day'],
+            'predicted':    pred,
+            'total_binder': tb,
+            'wb_ratio':     mix['WATER'] / max(tb, 1e-9),
+            'scm_pct':      (mix['FA'] + mix['SC']) / max(tb, 1e-9),
+            'chl_proba':    (float(chloride_proba_batch(chloride_model, x.reshape(1, -1))[0])
+                             if chloride_model is not None else None),
+        }
 
     # ------------------------------------------------------------------
     # Historical similar mixes
